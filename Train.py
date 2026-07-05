@@ -25,7 +25,7 @@ from utils import *
 import random
 
 import argparse
-
+print("All imports completed successfully")
 
 parser = argparse.ArgumentParser(description="MNAD")
 parser.add_argument('--gpus', nargs='+', type=str, help='gpus')
@@ -67,6 +67,7 @@ train_folder = args.dataset_path+"/"+args.dataset_type+"/training/frames"
 test_folder = args.dataset_path+"/"+args.dataset_type+"/testing/frames"
 
 # Loading dataset
+print("Loading Dataset..")
 train_dataset = DataLoader(train_folder, transforms.Compose([
              transforms.ToTensor(),          
              ]), resize_height=args.h, resize_width=args.w, time_step=args.t_length-1)
@@ -82,9 +83,10 @@ train_batch = data.DataLoader(train_dataset, batch_size = args.batch_size,
                               shuffle=True, num_workers=args.num_workers, drop_last=True)
 test_batch = data.DataLoader(test_dataset, batch_size = args.test_batch_size, 
                              shuffle=False, num_workers=args.num_workers_test, drop_last=False)
-
+print("Dataset loading completed")
 
 # Model setting
+print("Starting model setting..")
 assert args.method == 'pred' or args.method == 'recon', 'Wrong task name'
 if args.method == 'pred':
     from model.final_future_prediction_with_memory_spatial_sumonly_weight_ranking_top1 import *
@@ -98,8 +100,9 @@ params = params_encoder + params_decoder
 optimizer = torch.optim.Adam(params, lr = args.lr)
 scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer,T_max =args.epochs)
 model.cuda()
+print("Model setting completed successfully.")
 
-
+print("Model training started successfully. Check logs in /exp")
 # Report the training process
 log_dir = os.path.join('./exp', args.dataset_type, args.method, args.exp_dir)
 if not os.path.exists(log_dir):
@@ -159,6 +162,6 @@ torch.save(m_items, os.path.join(log_dir, 'keys.pt'))
     
 sys.stdout = orig_stdout
 f.close()
-
+print("Model training completed successfully. View the model in /exp");
 
 
