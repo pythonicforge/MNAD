@@ -7,7 +7,7 @@ import torch.nn.functional as F
 from .memory_final_spatial_sumonly_weight_ranking_top1 import *
 
 class Encoder(torch.nn.Module):
-    def __init__(self, t_length = 5, n_channel =3):
+    def __init__(self, t_length = 5, n_channel =3, input_channels = None):
         super(Encoder, self).__init__()
         
         def Basic(intInput, intOutput):
@@ -28,7 +28,10 @@ class Encoder(torch.nn.Module):
                 torch.nn.Conv2d(in_channels=intOutput, out_channels=intOutput, kernel_size=3, stride=1, padding=1),
             )
         
-        self.moduleConv1 = Basic(n_channel*(t_length-1), 64)
+        if input_channels is None:
+            input_channels = n_channel*(t_length-1)
+
+        self.moduleConv1 = Basic(input_channels, 64)
         self.modulePool1 = torch.nn.MaxPool2d(kernel_size=2, stride=2)
 
         self.moduleConv2 = Basic(64, 128)
@@ -128,10 +131,10 @@ class Decoder(torch.nn.Module):
 
 
 class convAE(torch.nn.Module):
-    def __init__(self, n_channel =3,  t_length = 5, memory_size = 10, feature_dim = 512, key_dim = 512, temp_update = 0.1, temp_gather=0.1):
+    def __init__(self, n_channel =3,  t_length = 5, memory_size = 10, feature_dim = 512, key_dim = 512, temp_update = 0.1, temp_gather=0.1, input_channels = None):
         super(convAE, self).__init__()
 
-        self.encoder = Encoder(t_length, n_channel)
+        self.encoder = Encoder(t_length, n_channel, input_channels)
         self.decoder = Decoder(t_length, n_channel)
         self.memory = Memory(memory_size,feature_dim, key_dim, temp_update, temp_gather)
        

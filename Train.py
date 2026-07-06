@@ -27,6 +27,37 @@ import random
 import argparse
 print("All imports completed successfully")
 
+
+def get_prediction_input_channels(frame_channels, t_length, input_mode):
+    past_frames = t_length - 1
+    if past_frames < 1:
+        raise ValueError('Prediction requires --t_length >= 2')
+
+    input_channels = frame_channels * past_frames
+    if input_mode == 'rgb_diff':
+        if past_frames < 2:
+            raise ValueError('rgb_diff prediction requires at least 2 past frames')
+        input_channels += frame_channels * (past_frames - 1)
+
+    return input_channels
+
+
+def build_prediction_input(imgs, frame_channels, t_length, input_mode):
+    past_frames = t_length - 1
+    past_channels = frame_channels * past_frames
+    past_rgb = imgs[:, :past_channels]
+
+    if input_mode == 'rgb':
+        return past_rgb
+
+    batch_size, _, height, width = past_rgb.size()
+    past_rgb_by_frame = past_rgb.contiguous().view(batch_size, past_frames, frame_channels, height, width)
+    frame_diffs = past_rgb_by_frame[:, 1:] - past_rgb_by_frame[:, :-1]
+    frame_diffs = frame_diffs.contiguous().view(batch_size, frame_channels * (past_frames - 1), height, width)
+
+    return torch.cat((past_rgb, frame_diffs), dim=1)
+
+
 parser = argparse.ArgumentParser(description="MNAD")
 parser.add_argument('--gpus', nargs='+', type=str, help='gpus')
 parser.add_argument('--batch_size', type=int, default=4, help='batch size for training')
@@ -39,6 +70,7 @@ parser.add_argument('--w', type=int, default=256, help='width of input images')
 parser.add_argument('--c', type=int, default=3, help='channel of input images')
 parser.add_argument('--lr', type=float, default=2e-4, help='initial learning rate')
 parser.add_argument('--method', type=str, default='pred', help='The target task for anoamly detection')
+parser.add_argument('--input_mode', type=str, default='rgb', choices=['rgb', 'rgb_diff'], help='prediction input representation')
 parser.add_argument('--t_length', type=int, default=5, help='length of the frame sequences')
 parser.add_argument('--fdim', type=int, default=512, help='channel dimension of the features')
 parser.add_argument('--mdim', type=int, default=512, help='channel dimension of the memory items')
@@ -50,6 +82,15 @@ parser.add_argument('--dataset_path', type=str, default='./dataset', help='direc
 parser.add_argument('--exp_dir', type=str, default='log', help='directory of log')
 
 args = parser.parse_args()
+
+if args.method != 'pred' and args.input_mode != 'rgb':
+    raise ValueError('rgb_diff input_mode is only supported with --method pred')
+
+print("Python:", sys.executable)
+print("Torch:", torch.__version__)
+print("CUDA:", torch.version.cuda)
+print("CUDA available:", torch.cuda.is_available())
+print("GPU count:", torch.cuda.device_count())
 
 os.environ["CUDA_DEVICE_ORDER"]="PCI_BUS_ID"
 if args.gpus is None:
@@ -90,7 +131,8 @@ print("Starting model setting..")
 assert args.method == 'pred' or args.method == 'recon', 'Wrong task name'
 if args.method == 'pred':
     from model.final_future_prediction_with_memory_spatial_sumonly_weight_ranking_top1 import *
-    model = convAE(args.c, args.t_length, args.msize, args.fdim, args.mdim)
+    input_channels = get_prediction_input_channels(args.c, args.t_length, args.input_mode)
+    model = convAE(args.c, args.t_length, args.msize, args.fdim, args.mdim, input_channels=input_channels)
 else:
     from model.Reconstruction import *
     model = convAE(args.c, memory_size = args.msize, feature_dim = args.fdim, key_dim = args.mdim)
@@ -127,7 +169,8 @@ for epoch in range(args.epochs):
         imgs = Variable(imgs).cuda()
         
         if args.method == 'pred':
-            outputs, _, _, m_items, softmax_score_query, softmax_score_memory, separateness_loss, compactness_loss = model.forward(imgs[:,0:12], m_items, True)
+            model_input = build_prediction_input(imgs, args.c, args.t_length, args.input_mode)
+            outputs, _, _, m_items, softmax_score_query, softmax_score_memory, separateness_loss, compactness_loss = model.forward(model_input, m_items, True)
         
         else:
             outputs, _, _, m_items, softmax_score_query, softmax_score_memory, separateness_loss, compactness_loss = model.forward(imgs, m_items, True)
@@ -135,7 +178,8 @@ for epoch in range(args.epochs):
         
         optimizer.zero_grad()
         if args.method == 'pred':
-            loss_pixel = torch.mean(loss_func_mse(outputs, imgs[:,12:]))
+            target_start = args.c * (args.t_length - 1)
+            loss_pixel = torch.mean(loss_func_mse(outputs, imgs[:, target_start:]))
         else:
             loss_pixel = torch.mean(loss_func_mse(outputs, imgs))
             
@@ -163,5 +207,4 @@ torch.save(m_items, os.path.join(log_dir, 'keys.pt'))
 sys.stdout = orig_stdout
 f.close()
 print("Model training completed successfully. View the model in /exp");
-
 

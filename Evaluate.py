@@ -30,6 +30,36 @@ import glob
 import argparse
 
 
+def get_prediction_input_channels(frame_channels, t_length, input_mode):
+    past_frames = t_length - 1
+    if past_frames < 1:
+        raise ValueError('Prediction requires --t_length >= 2')
+
+    input_channels = frame_channels * past_frames
+    if input_mode == 'rgb_diff':
+        if past_frames < 2:
+            raise ValueError('rgb_diff prediction requires at least 2 past frames')
+        input_channels += frame_channels * (past_frames - 1)
+
+    return input_channels
+
+
+def build_prediction_input(imgs, frame_channels, t_length, input_mode):
+    past_frames = t_length - 1
+    past_channels = frame_channels * past_frames
+    past_rgb = imgs[:, :past_channels]
+
+    if input_mode == 'rgb':
+        return past_rgb
+
+    batch_size, _, height, width = past_rgb.size()
+    past_rgb_by_frame = past_rgb.contiguous().view(batch_size, past_frames, frame_channels, height, width)
+    frame_diffs = past_rgb_by_frame[:, 1:] - past_rgb_by_frame[:, :-1]
+    frame_diffs = frame_diffs.contiguous().view(batch_size, frame_channels * (past_frames - 1), height, width)
+
+    return torch.cat((past_rgb, frame_diffs), dim=1)
+
+
 parser = argparse.ArgumentParser(description="MNAD")
 parser.add_argument('--gpus', nargs='+', type=str, help='gpus')
 parser.add_argument('--batch_size', type=int, default=4, help='batch size for training')
@@ -38,6 +68,7 @@ parser.add_argument('--h', type=int, default=256, help='height of input images')
 parser.add_argument('--w', type=int, default=256, help='width of input images')
 parser.add_argument('--c', type=int, default=3, help='channel of input images')
 parser.add_argument('--method', type=str, default='pred', help='The target task for anoamly detection')
+parser.add_argument('--input_mode', type=str, default='rgb', choices=['rgb', 'rgb_diff'], help='prediction input representation')
 parser.add_argument('--t_length', type=int, default=5, help='length of the frame sequences')
 parser.add_argument('--fdim', type=int, default=512, help='channel dimension of the features')
 parser.add_argument('--mdim', type=int, default=512, help='channel dimension of the memory items')
@@ -52,6 +83,11 @@ parser.add_argument('--model_dir', type=str, help='directory of model')
 parser.add_argument('--m_items_dir', type=str, help='directory of model')
 
 args = parser.parse_args()
+
+if args.method != 'pred' and args.input_mode != 'rgb':
+    raise ValueError('rgb_diff input_mode is only supported with --method pred')
+
+past_frames = args.t_length - 1
 
 os.environ["CUDA_DEVICE_ORDER"]="PCI_BUS_ID"
 if args.gpus is None:
@@ -83,6 +119,11 @@ loss_func_mse = nn.MSELoss(reduction='none')
 model = torch.load(args.model_dir)
 model.cuda()
 m_items = torch.load(args.m_items_dir)
+if args.method == 'pred':
+    input_channels = get_prediction_input_channels(args.c, args.t_length, args.input_mode)
+    model_input_channels = model.encoder.moduleConv1[0].in_channels
+    if model_input_channels != input_channels:
+        raise ValueError('Loaded model expects {} input channels, but {} mode provides {}'.format(model_input_channels, args.input_mode, input_channels))
 labels = np.load('./data/frame_labels_'+args.dataset_type+'.npy')
 
 videos = OrderedDict()
@@ -106,7 +147,7 @@ print('Evaluation of', args.dataset_type)
 for video in sorted(videos_list):
     video_name = video.split('/')[-1]
     if args.method == 'pred':
-        labels_list = np.append(labels_list, labels[0][4+label_length:videos[video_name]['length']+label_length])
+        labels_list = np.append(labels_list, labels[0][past_frames+label_length:videos[video_name]['length']+label_length])
     else:
         labels_list = np.append(labels_list, labels[0][label_length:videos[video_name]['length']+label_length])
     label_length += videos[video_name]['length']
@@ -123,7 +164,7 @@ model.eval()
 for k,(imgs) in enumerate(test_batch):
     
     if args.method == 'pred':
-        if k == label_length-4*(video_num+1):
+        if k == label_length-past_frames*(video_num+1):
             video_num += 1
             label_length += videos[videos_list[video_num].split('/')[-1]]['length']
     else:
@@ -134,12 +175,15 @@ for k,(imgs) in enumerate(test_batch):
     imgs = Variable(imgs).cuda()
     
     if args.method == 'pred':
-        outputs, feas, updated_feas, m_items_test, softmax_score_query, softmax_score_memory, _, _, _, compactness_loss = model.forward(imgs[:,0:3*4], m_items_test, False)
-        mse_imgs = torch.mean(loss_func_mse((outputs[0]+1)/2, (imgs[0,3*4:]+1)/2)).item()
+        model_input = build_prediction_input(imgs, args.c, args.t_length, args.input_mode)
+        target_start = args.c * past_frames
+        target = imgs[:, target_start:]
+        outputs, feas, updated_feas, m_items_test, softmax_score_query, softmax_score_memory, _, _, _, compactness_loss = model.forward(model_input, m_items_test, False)
+        mse_imgs = torch.mean(loss_func_mse((outputs[0]+1)/2, (target[0]+1)/2)).item()
         mse_feas = compactness_loss.item()
 
         # Calculating the threshold for updating at the test time
-        point_sc = point_score(outputs, imgs[:,3*4:])
+        point_sc = point_score(outputs, target)
     
     else:
         outputs, feas, updated_feas, m_items_test, softmax_score_query, softmax_score_memory, compactness_loss = model.forward(imgs, m_items_test, False)
