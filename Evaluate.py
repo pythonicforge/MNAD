@@ -44,12 +44,23 @@ def get_prediction_input_channels(frame_channels, t_length, input_mode):
     return input_channels
 
 
+def get_prediction_motion_channels(frame_channels, t_length, input_mode):
+    if input_mode != 'rgb_motion':
+        return None
+
+    past_frames = t_length - 1
+    if past_frames < 2:
+        raise ValueError('rgb_motion prediction requires at least 2 past frames')
+
+    return frame_channels * (past_frames - 1)
+
+
 def build_prediction_input(imgs, frame_channels, t_length, input_mode):
     past_frames = t_length - 1
     past_channels = frame_channels * past_frames
     past_rgb = imgs[:, :past_channels]
 
-    if input_mode == 'rgb':
+    if input_mode in ['rgb', 'rgb_motion']:
         return past_rgb
 
     batch_size, _, height, width = past_rgb.size()
@@ -60,6 +71,17 @@ def build_prediction_input(imgs, frame_channels, t_length, input_mode):
     return torch.cat((past_rgb, frame_diffs), dim=1)
 
 
+def build_motion_input(imgs, frame_channels, t_length):
+    past_frames = t_length - 1
+    past_channels = frame_channels * past_frames
+    past_rgb = imgs[:, :past_channels]
+    batch_size, _, height, width = past_rgb.size()
+    past_rgb_by_frame = past_rgb.contiguous().view(batch_size, past_frames, frame_channels, height, width)
+    frame_diffs = past_rgb_by_frame[:, 1:] - past_rgb_by_frame[:, :-1]
+
+    return frame_diffs.contiguous().view(batch_size, frame_channels * (past_frames - 1), height, width)
+
+
 parser = argparse.ArgumentParser(description="MNAD")
 parser.add_argument('--gpus', nargs='+', type=str, help='gpus')
 parser.add_argument('--batch_size', type=int, default=4, help='batch size for training')
@@ -68,7 +90,7 @@ parser.add_argument('--h', type=int, default=256, help='height of input images')
 parser.add_argument('--w', type=int, default=256, help='width of input images')
 parser.add_argument('--c', type=int, default=3, help='channel of input images')
 parser.add_argument('--method', type=str, default='pred', help='The target task for anoamly detection')
-parser.add_argument('--input_mode', type=str, default='rgb', choices=['rgb', 'rgb_diff'], help='prediction input representation')
+parser.add_argument('--input_mode', type=str, default='rgb', choices=['rgb', 'rgb_diff', 'rgb_motion'], help='prediction input representation')
 parser.add_argument('--t_length', type=int, default=5, help='length of the frame sequences')
 parser.add_argument('--fdim', type=int, default=512, help='channel dimension of the features')
 parser.add_argument('--mdim', type=int, default=512, help='channel dimension of the memory items')
@@ -85,7 +107,7 @@ parser.add_argument('--m_items_dir', type=str, help='directory of model')
 args = parser.parse_args()
 
 if args.method != 'pred' and args.input_mode != 'rgb':
-    raise ValueError('rgb_diff input_mode is only supported with --method pred')
+    raise ValueError('motion input modes are only supported with --method pred')
 
 past_frames = args.t_length - 1
 
@@ -119,11 +141,23 @@ loss_func_mse = nn.MSELoss(reduction='none')
 model = torch.load(args.model_dir)
 model.cuda()
 m_items = torch.load(args.m_items_dir)
+memory_mode = getattr(model, 'memory_mode', 'single')
+print(f'Loaded model: memory_mode={memory_mode}')
 if args.method == 'pred':
     input_channels = get_prediction_input_channels(args.c, args.t_length, args.input_mode)
+    motion_input_channels = get_prediction_motion_channels(args.c, args.t_length, args.input_mode)
     model_input_channels = model.encoder.moduleConv1[0].in_channels
     if model_input_channels != input_channels:
         raise ValueError('Loaded model expects {} input channels, but {} mode provides {}'.format(model_input_channels, args.input_mode, input_channels))
+    model_uses_motion = getattr(model, 'use_motion_branch', False)
+    if args.input_mode == 'rgb_motion':
+        if not model_uses_motion:
+            raise ValueError('Loaded model does not contain the rgb_motion branch')
+        model_motion_channels = model.motion_encoder.moduleConv1[0].in_channels
+        if model_motion_channels != motion_input_channels:
+            raise ValueError('Loaded motion branch expects {} input channels, but rgb_motion mode provides {}'.format(model_motion_channels, motion_input_channels))
+    elif model_uses_motion:
+        raise ValueError('Loaded model contains the rgb_motion branch; evaluate it with --input_mode rgb_motion')
 labels = np.load('./data/frame_labels_'+args.dataset_type+'.npy')
 
 videos = OrderedDict()
@@ -157,7 +191,7 @@ for video in sorted(videos_list):
 label_length = 0
 video_num = 0
 label_length += videos[videos_list[video_num].split('/')[-1]]['length']
-m_items_test = m_items.clone()
+m_items_test = [t.clone() for t in m_items] if isinstance(m_items, list) else m_items.clone()
 
 model.eval()
 
@@ -176,9 +210,10 @@ for k,(imgs) in enumerate(test_batch):
     
     if args.method == 'pred':
         model_input = build_prediction_input(imgs, args.c, args.t_length, args.input_mode)
+        motion_input = build_motion_input(imgs, args.c, args.t_length) if args.input_mode == 'rgb_motion' else None
         target_start = args.c * past_frames
         target = imgs[:, target_start:]
-        outputs, feas, updated_feas, m_items_test, softmax_score_query, softmax_score_memory, _, _, _, compactness_loss = model.forward(model_input, m_items_test, False)
+        outputs, feas, updated_feas, m_items_test, softmax_score_query, softmax_score_memory, _, _, _, compactness_loss = model.forward(model_input, m_items_test, False, motion_input)
         mse_imgs = torch.mean(loss_func_mse((outputs[0]+1)/2, (target[0]+1)/2)).item()
         mse_feas = compactness_loss.item()
 
@@ -194,9 +229,12 @@ for k,(imgs) in enumerate(test_batch):
         point_sc = point_score(outputs, imgs)
 
     if  point_sc < args.th:
-        query = F.normalize(feas, dim=1)
-        query = query.permute(0,2,3,1) # b X h X w X d
-        m_items_test = model.memory.update(query, m_items_test, False)
+        if args.method == 'pred' and hasattr(model, 'update_memory'):
+            m_items_test = model.update_memory(feas, m_items_test, False)
+        else:
+            query = F.normalize(feas, dim=1)
+            query = query.permute(0,2,3,1)
+            m_items_test = model.memory.update(query, m_items_test, False)
 
     psnr_list[videos_list[video_num].split('/')[-1]].append(psnr(mse_imgs))
     feature_distance_list[videos_list[video_num].split('/')[-1]].append(mse_feas)

@@ -42,12 +42,23 @@ def get_prediction_input_channels(frame_channels, t_length, input_mode):
     return input_channels
 
 
+def get_prediction_motion_channels(frame_channels, t_length, input_mode):
+    if input_mode != 'rgb_motion':
+        return None
+
+    past_frames = t_length - 1
+    if past_frames < 2:
+        raise ValueError('rgb_motion prediction requires at least 2 past frames')
+
+    return frame_channels * (past_frames - 1)
+
+
 def build_prediction_input(imgs, frame_channels, t_length, input_mode):
     past_frames = t_length - 1
     past_channels = frame_channels * past_frames
     past_rgb = imgs[:, :past_channels]
 
-    if input_mode == 'rgb':
+    if input_mode in ['rgb', 'rgb_motion']:
         return past_rgb
 
     batch_size, _, height, width = past_rgb.size()
@@ -56,6 +67,17 @@ def build_prediction_input(imgs, frame_channels, t_length, input_mode):
     frame_diffs = frame_diffs.contiguous().view(batch_size, frame_channels * (past_frames - 1), height, width)
 
     return torch.cat((past_rgb, frame_diffs), dim=1)
+
+
+def build_motion_input(imgs, frame_channels, t_length):
+    past_frames = t_length - 1
+    past_channels = frame_channels * past_frames
+    past_rgb = imgs[:, :past_channels]
+    batch_size, _, height, width = past_rgb.size()
+    past_rgb_by_frame = past_rgb.contiguous().view(batch_size, past_frames, frame_channels, height, width)
+    frame_diffs = past_rgb_by_frame[:, 1:] - past_rgb_by_frame[:, :-1]
+
+    return frame_diffs.contiguous().view(batch_size, frame_channels * (past_frames - 1), height, width)
 
 
 parser = argparse.ArgumentParser(description="MNAD")
@@ -70,7 +92,7 @@ parser.add_argument('--w', type=int, default=256, help='width of input images')
 parser.add_argument('--c', type=int, default=3, help='channel of input images')
 parser.add_argument('--lr', type=float, default=2e-4, help='initial learning rate')
 parser.add_argument('--method', type=str, default='pred', help='The target task for anoamly detection')
-parser.add_argument('--input_mode', type=str, default='rgb', choices=['rgb', 'rgb_diff'], help='prediction input representation')
+parser.add_argument('--input_mode', type=str, default='rgb', choices=['rgb', 'rgb_diff', 'rgb_motion'], help='prediction input representation')
 parser.add_argument('--t_length', type=int, default=5, help='length of the frame sequences')
 parser.add_argument('--fdim', type=int, default=512, help='channel dimension of the features')
 parser.add_argument('--mdim', type=int, default=512, help='channel dimension of the memory items')
@@ -80,11 +102,13 @@ parser.add_argument('--num_workers_test', type=int, default=1, help='number of w
 parser.add_argument('--dataset_type', type=str, default='ped2', help='type of dataset: ped2, avenue, shanghai')
 parser.add_argument('--dataset_path', type=str, default='./dataset', help='directory of data')
 parser.add_argument('--exp_dir', type=str, default='log', help='directory of log')
+parser.add_argument('--memory_mode', type=str, default='single', choices=['single', 'multi'], help='memory architecture')
+parser.add_argument('--num_memories', type=int, default=2, help='number of memory banks (multi mode)')
 
 args = parser.parse_args()
 
 if args.method != 'pred' and args.input_mode != 'rgb':
-    raise ValueError('rgb_diff input_mode is only supported with --method pred')
+    raise ValueError('motion input modes are only supported with --method pred')
 
 print("Python:", sys.executable)
 print("Torch:", torch.__version__)
@@ -132,13 +156,17 @@ assert args.method == 'pred' or args.method == 'recon', 'Wrong task name'
 if args.method == 'pred':
     from model.final_future_prediction_with_memory_spatial_sumonly_weight_ranking_top1 import *
     input_channels = get_prediction_input_channels(args.c, args.t_length, args.input_mode)
-    model = convAE(args.c, args.t_length, args.msize, args.fdim, args.mdim, input_channels=input_channels)
+    motion_input_channels = get_prediction_motion_channels(args.c, args.t_length, args.input_mode)
+    model = convAE(args.c, args.t_length, args.msize, args.fdim, args.mdim, input_channels=input_channels, motion_input_channels=motion_input_channels, memory_mode=args.memory_mode, num_memories=args.num_memories)
 else:
     from model.Reconstruction import *
     model = convAE(args.c, memory_size = args.msize, feature_dim = args.fdim, key_dim = args.mdim)
 params_encoder =  list(model.encoder.parameters()) 
 params_decoder = list(model.decoder.parameters())
 params = params_encoder + params_decoder
+if args.method == 'pred' and getattr(model, 'use_motion_branch', False):
+    params += list(model.motion_encoder.parameters())
+    params += list(model.bottleneck_fusion.parameters())
 optimizer = torch.optim.Adam(params, lr = args.lr)
 scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer,T_max =args.epochs)
 model.cuda()
@@ -153,24 +181,43 @@ orig_stdout = sys.stdout
 f = open(os.path.join(log_dir, 'log.txt'),'w')
 sys.stdout= f
 
+def log_train(message):
+    print(message)
+    print(message, file=orig_stdout)
+    f.flush()
+
 loss_func_mse = nn.MSELoss(reduction='none')
 
 # Training
 
-m_items = F.normalize(torch.rand((args.msize, args.mdim), dtype=torch.float), dim=1).cuda() # Initialize the memory items
+if args.memory_mode == 'multi':
+    sub_dim = args.mdim // args.num_memories
+    assert args.mdim % args.num_memories == 0, 'mdim must be divisible by num_memories'
+    m_items = [F.normalize(torch.rand((args.msize, sub_dim), dtype=torch.float), dim=1).cuda()
+               for _ in range(args.num_memories)]
+    log_train(f'Multi-memory mode: {args.num_memories} banks, sub-dim={sub_dim}')
+else:
+    m_items = F.normalize(torch.rand((args.msize, args.mdim), dtype=torch.float), dim=1).cuda()
+    log_train('Single-memory mode')
+training_start = time.time()
 
 for epoch in range(args.epochs):
     labels_list = []
     model.train()
     
-    start = time.time()
+    epoch_start = time.time()
+    epoch_loss_pixel = 0
+    epoch_loss_compact = 0
+    epoch_loss_separate = 0
+    epoch_batches = 0
     for j,(imgs) in enumerate(train_batch):
         
         imgs = Variable(imgs).cuda()
         
         if args.method == 'pred':
             model_input = build_prediction_input(imgs, args.c, args.t_length, args.input_mode)
-            outputs, _, _, m_items, softmax_score_query, softmax_score_memory, separateness_loss, compactness_loss = model.forward(model_input, m_items, True)
+            motion_input = build_motion_input(imgs, args.c, args.t_length) if args.input_mode == 'rgb_motion' else None
+            outputs, _, _, m_items, softmax_score_query, softmax_score_memory, separateness_loss, compactness_loss = model.forward(model_input, m_items, True, motion_input)
         
         else:
             outputs, _, _, m_items, softmax_score_query, softmax_score_memory, separateness_loss, compactness_loss = model.forward(imgs, m_items, True)
@@ -186,18 +233,28 @@ for epoch in range(args.epochs):
         loss = loss_pixel + args.loss_compact * compactness_loss + args.loss_separate * separateness_loss
         loss.backward(retain_graph=True)
         optimizer.step()
+        epoch_loss_pixel += loss_pixel.item()
+        epoch_loss_compact += compactness_loss.item()
+        epoch_loss_separate += separateness_loss.item()
+        epoch_batches += 1
         
     scheduler.step()
+    epoch_elapsed = time.time() - epoch_start
+    total_elapsed = time.time() - training_start
+    avg_loss_pixel = epoch_loss_pixel / epoch_batches
+    avg_loss_compact = epoch_loss_compact / epoch_batches
+    avg_loss_separate = epoch_loss_separate / epoch_batches
     
-    print('----------------------------------------')
-    print('Epoch:', epoch+1)
+    log_train('----------------------------------------')
+    log_train('Epoch: {} / {} | Input mode: {}'.format(epoch+1, args.epochs, args.input_mode))
     if args.method == 'pred':
-        print('Loss: Prediction {:.6f}/ Compactness {:.6f}/ Separateness {:.6f}'.format(loss_pixel.item(), compactness_loss.item(), separateness_loss.item()))
+        log_train('Loss: Prediction {:.6f}/ Compactness {:.6f}/ Separateness {:.6f}'.format(avg_loss_pixel, avg_loss_compact, avg_loss_separate))
     else:
-        print('Loss: Reconstruction {:.6f}/ Compactness {:.6f}/ Separateness {:.6f}'.format(loss_pixel.item(), compactness_loss.item(), separateness_loss.item()))
+        log_train('Loss: Reconstruction {:.6f}/ Compactness {:.6f}/ Separateness {:.6f}'.format(avg_loss_pixel, avg_loss_compact, avg_loss_separate))
+    log_train('Time: Epoch {:.2f}s / Total {:.2f}s'.format(epoch_elapsed, total_elapsed))
     print('Memory_items:')
     print(m_items)
-    print('----------------------------------------')
+    log_train('----------------------------------------')
     
 print('Training is finished')
 # Save the model and the memory items
@@ -207,4 +264,3 @@ torch.save(m_items, os.path.join(log_dir, 'keys.pt'))
 sys.stdout = orig_stdout
 f.close()
 print("Model training completed successfully. View the model in /exp");
-
