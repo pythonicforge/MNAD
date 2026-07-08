@@ -71,6 +71,41 @@ def build_prediction_input(imgs, frame_channels, t_length, input_mode):
     return torch.cat((past_rgb, frame_diffs), dim=1)
 
 
+def build_flow_input(imgs, frame_channels, t_length):
+    past_frames = t_length - 1
+    past_channels = frame_channels * past_frames
+    past_rgb = imgs[:, :past_channels]
+    batch_size, _, height, width = past_rgb.size()
+    device = imgs.device
+
+    frames = past_rgb.contiguous().view(batch_size, past_frames, frame_channels, height, width)
+    frames_cpu = frames.detach().cpu().numpy()
+
+    flow_channels_list = []
+    for i in range(past_frames - 1):
+        flow_batch = np.zeros((batch_size, 2, height, width), dtype=np.float32)
+        for b in range(batch_size):
+            prev_np = frames_cpu[b, i].transpose(1, 2, 0)
+            next_np = frames_cpu[b, i + 1].transpose(1, 2, 0)
+            prev_uint8 = ((prev_np + 1) * 127.5).clip(0, 255).astype(np.uint8)
+            next_uint8 = ((next_np + 1) * 127.5).clip(0, 255).astype(np.uint8)
+            prev_gray = cv2.cvtColor(prev_uint8, cv2.COLOR_BGR2GRAY)
+            next_gray = cv2.cvtColor(next_uint8, cv2.COLOR_BGR2GRAY)
+            flow = cv2.calcOpticalFlowFarneback(
+                prev_gray, next_gray, None, 0.5, 3, 15, 3, 5, 1.2, 0)
+            flow = flow.astype(np.float32) / 127.5
+            flow_batch[b] = flow.transpose(2, 0, 1)
+        flow_channels_list.append(torch.from_numpy(flow_batch).to(device))
+
+    return torch.cat(flow_channels_list, dim=1)
+
+
+def deep_clone_memory_items(m_items):
+    if isinstance(m_items, list):
+        return [deep_clone_memory_items(item) for item in m_items]
+    return m_items.clone()
+
+
 def build_motion_input(imgs, frame_channels, t_length):
     past_frames = t_length - 1
     past_channels = frame_channels * past_frames
@@ -143,6 +178,8 @@ model.cuda()
 m_items = torch.load(args.m_items_dir)
 memory_mode = getattr(model, 'memory_mode', 'single')
 print(f'Loaded model: memory_mode={memory_mode}')
+if memory_mode == 'rgb_flow' and args.input_mode != 'rgb':
+    raise ValueError('rgb_flow model requires --input_mode rgb')
 if args.method == 'pred':
     input_channels = get_prediction_input_channels(args.c, args.t_length, args.input_mode)
     motion_input_channels = get_prediction_motion_channels(args.c, args.t_length, args.input_mode)
@@ -191,7 +228,7 @@ for video in sorted(videos_list):
 label_length = 0
 video_num = 0
 label_length += videos[videos_list[video_num].split('/')[-1]]['length']
-m_items_test = [t.clone() for t in m_items] if isinstance(m_items, list) else m_items.clone()
+m_items_test = deep_clone_memory_items(m_items)
 
 model.eval()
 
@@ -211,6 +248,8 @@ for k,(imgs) in enumerate(test_batch):
     if args.method == 'pred':
         model_input = build_prediction_input(imgs, args.c, args.t_length, args.input_mode)
         motion_input = build_motion_input(imgs, args.c, args.t_length) if args.input_mode == 'rgb_motion' else None
+        if memory_mode == 'rgb_flow':
+            motion_input = build_flow_input(imgs, args.c, args.t_length)
         target_start = args.c * past_frames
         target = imgs[:, target_start:]
         outputs, feas, updated_feas, m_items_test, softmax_score_query, softmax_score_memory, _, _, _, compactness_loss = model.forward(model_input, m_items_test, False, motion_input)
