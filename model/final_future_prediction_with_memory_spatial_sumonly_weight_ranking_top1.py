@@ -59,8 +59,7 @@ class Encoder(torch.nn.Module):
         
         return tensorConv4, tensorConv1, tensorConv2, tensorConv3
 
-    
-    
+
 class Decoder(torch.nn.Module):
     def __init__(self, t_length = 5, n_channel =3):
         super(Decoder, self).__init__()
@@ -124,29 +123,64 @@ class Decoder(torch.nn.Module):
         cat2 = torch.cat((skip1, tensorUpsample2), dim = 1)
         
         output = self.moduleDeconv1(cat2)
-
                 
         return output
-    
+
+
+class MultiScaleFusion(nn.Module):
+    def __init__(self, feat_dim=512, proj_channels=(16, 16, 32)):
+        super().__init__()
+        self.proj1 = nn.Sequential(
+            nn.AdaptiveAvgPool2d(32),
+            nn.Conv2d(64, proj_channels[0], kernel_size=1),
+            nn.BatchNorm2d(proj_channels[0]),
+            nn.ReLU(inplace=False)
+        )
+        self.proj2 = nn.Sequential(
+            nn.AdaptiveAvgPool2d(32),
+            nn.Conv2d(128, proj_channels[1], kernel_size=1),
+            nn.BatchNorm2d(proj_channels[1]),
+            nn.ReLU(inplace=False)
+        )
+        self.proj3 = nn.Sequential(
+            nn.AdaptiveAvgPool2d(32),
+            nn.Conv2d(256, proj_channels[2], kernel_size=1),
+            nn.BatchNorm2d(proj_channels[2]),
+            nn.ReLU(inplace=False)
+        )
+        total_proj = sum(proj_channels)
+        self.fusion = nn.Sequential(
+            nn.Conv2d(feat_dim + total_proj, feat_dim, kernel_size=1),
+            nn.BatchNorm2d(feat_dim),
+            nn.ReLU(inplace=False)
+        )
+
+    def forward(self, fea, skip1, skip2, skip3):
+        ms = torch.cat([self.proj1(skip1), self.proj2(skip2), self.proj3(skip3)], dim=1)
+        return self.fusion(torch.cat([fea, ms], dim=1))
 
 
 class convAE(torch.nn.Module):
-    def __init__(self, n_channel =3,  t_length = 5, memory_size = 10, feature_dim = 512, key_dim = 512, temp_update = 0.1, temp_gather=0.1, input_channels = None, motion_input_channels = None, memory_mode='single', num_memories=2):
+    def __init__(self, n_channel=3, t_length=5, memory_size=10, feature_dim=512, key_dim=512,
+                 temp_update=0.1, temp_gather=0.1, input_channels=None,
+                 memory_mode='single', num_memories=2,
+                 use_multiscale=False, topk=None, loss_diversity=0.0,
+                 use_margin=False, margin=0.1):
         super(convAE, self).__init__()
 
         self.encoder = Encoder(t_length, n_channel, input_channels)
-        self.use_motion_branch = motion_input_channels is not None
-        if self.use_motion_branch:
-            self.motion_encoder = Encoder(t_length, n_channel, motion_input_channels)
-            self.bottleneck_fusion = torch.nn.Sequential(
-                torch.nn.Conv2d(in_channels=1024, out_channels=512, kernel_size=1, stride=1, padding=0),
-                torch.nn.BatchNorm2d(512),
-                torch.nn.ReLU(inplace=False)
-            )
         self.decoder = Decoder(t_length, n_channel)
 
         self.memory_mode = memory_mode
         self.num_memories = num_memories
+        self.use_multiscale = use_multiscale
+        self.topk = topk
+        self.loss_diversity = loss_diversity
+        self.use_margin = use_margin
+        self.margin = margin
+
+        if use_multiscale:
+            self.multiscale_fusion = MultiScaleFusion(feature_dim)
 
         if memory_mode == 'multi':
             if feature_dim % num_memories != 0:
@@ -154,11 +188,13 @@ class convAE(torch.nn.Module):
             sub_dim = feature_dim // num_memories
             self.memory = None
             self.memories = nn.ModuleList([
-                Memory(memory_size, sub_dim, sub_dim, temp_update, temp_gather)
+                Memory(memory_size, sub_dim, sub_dim, temp_update, temp_gather,
+                       topk, use_margin, margin)
                 for _ in range(num_memories)
             ])
         else:
-            self.memory = Memory(memory_size, feature_dim, key_dim, temp_update, temp_gather)
+            self.memory = Memory(memory_size, feature_dim, key_dim, temp_update, temp_gather,
+                                 topk, use_margin, margin)
             self.memories = None
 
 
@@ -169,17 +205,22 @@ class convAE(torch.nn.Module):
             updated_keys_list = []
             sep_losses = []
             comp_losses = []
+            div_losses = []
+            margin_losses = []
 
             for i, split in enumerate(fea_splits):
                 result = self.memories[i](split, keys[i], train)
                 if train:
-                    updated_fea_split, updated_k, _, _, sep, comp = result
+                    updated_fea_split, updated_k, _, _, sep, comp, margin = result
                     sep_losses.append(sep.unsqueeze(0))
+                    margin_losses.append(margin.unsqueeze(0))
                 else:
                     updated_fea_split, updated_k, _, _, _, _, _, comp = result
                 memory_outputs.append(updated_fea_split)
                 updated_keys_list.append(updated_k)
                 comp_losses.append(comp.unsqueeze(0))
+                if train and self.loss_diversity > 0:
+                    div_losses.append(self.memories[i].diversity_loss(keys[i]).unsqueeze(0))
 
             updated_fea = torch.cat(memory_outputs, dim=1)
             keys = updated_keys_list
@@ -187,11 +228,23 @@ class convAE(torch.nn.Module):
 
             if train:
                 separateness_loss = torch.cat(sep_losses).mean()
-                return updated_fea, keys, None, None, separateness_loss, compactness_loss
+                margin_loss = torch.cat(margin_losses).mean()
+                if self.loss_diversity > 0 and div_losses:
+                    diversity_loss = torch.cat(div_losses).mean()
+                else:
+                    diversity_loss = torch.zeros_like(separateness_loss)
+                return updated_fea, keys, separateness_loss, compactness_loss, diversity_loss, margin_loss
             else:
-                return updated_fea, keys, None, None, None, None, None, compactness_loss
+                return updated_fea, keys, compactness_loss
 
-        return self.memory(fea, keys, train)
+        result = self.memory(fea, keys, train)
+        if train:
+            updated_fea, keys, _, _, separateness_loss, compactness_loss, margin_loss = result
+            diversity_loss = torch.tensor(0.0, device=fea.device)
+            return updated_fea, keys, separateness_loss, compactness_loss, diversity_loss, margin_loss
+        else:
+            updated_fea, keys, _, _, query_re, top1_keys, keys_ind, compactness_loss = result
+            return updated_fea, keys, query_re, top1_keys, keys_ind, compactness_loss
 
 
     def update_memory(self, fea, keys, train=False):
@@ -209,35 +262,24 @@ class convAE(torch.nn.Module):
             return self.memory.update(query, keys, train)
 
 
-    def forward(self, x, keys, train=True, motion=None):
+    def forward(self, x, keys, train=True):
 
         fea, skip1, skip2, skip3 = self.encoder(x)
-        if getattr(self, 'use_motion_branch', False):
-            if motion is None:
-                raise ValueError('motion input is required when use_motion_branch=True')
-            motion_fea, _, _, _ = self.motion_encoder(motion)
-            fea = self.bottleneck_fusion(torch.cat((fea, motion_fea), dim=1))
+
+        if self.use_multiscale:
+            fea = self.multiscale_fusion(fea, skip1, skip2, skip3)
 
         if train:
-            updated_fea, keys, ss_q, ss_m, separateness_loss, compactness_loss = self._memory_forward(fea, keys, train)
+            updated_fea, keys, separateness_loss, compactness_loss, diversity_loss, margin_loss = self._memory_forward(fea, keys, train)
             output = self.decoder(updated_fea, skip1, skip2, skip3)
-            return output, fea, updated_fea, keys, ss_q, ss_m, separateness_loss, compactness_loss
+            return output, fea, updated_fea, keys, separateness_loss, compactness_loss, diversity_loss, margin_loss
 
         else:
-            result = self._memory_forward(fea, keys, train)
             if self.memory_mode == 'multi':
-                updated_fea, keys, ss_q, ss_m, _, _, _, compactness_loss = result
+                updated_fea, keys, compactness_loss = self._memory_forward(fea, keys, train)
+                query_re, top1_keys, keys_ind = None, None, None
             else:
-                updated_fea, keys, ss_q, ss_m, query_re, top1_keys, keys_ind, compactness_loss = result
+                updated_fea, keys, query_re, top1_keys, keys_ind, compactness_loss = self._memory_forward(fea, keys, train)
 
             output = self.decoder(updated_fea, skip1, skip2, skip3)
-            if self.memory_mode == 'multi':
-                query_re, top1_keys, keys_ind = None, None, None
-            return output, fea, updated_fea, keys, ss_q, ss_m, query_re, top1_keys, keys_ind, compactness_loss
-        
-                                          
-
-
-
-    
-    
+            return output, fea, updated_fea, keys, query_re, top1_keys, keys_ind, compactness_loss

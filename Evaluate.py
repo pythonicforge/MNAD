@@ -30,58 +30,6 @@ import glob
 import argparse
 
 
-def get_prediction_input_channels(frame_channels, t_length, input_mode):
-    past_frames = t_length - 1
-    if past_frames < 1:
-        raise ValueError('Prediction requires --t_length >= 2')
-
-    input_channels = frame_channels * past_frames
-    if input_mode == 'rgb_diff':
-        if past_frames < 2:
-            raise ValueError('rgb_diff prediction requires at least 2 past frames')
-        input_channels += frame_channels * (past_frames - 1)
-
-    return input_channels
-
-
-def get_prediction_motion_channels(frame_channels, t_length, input_mode):
-    if input_mode != 'rgb_motion':
-        return None
-
-    past_frames = t_length - 1
-    if past_frames < 2:
-        raise ValueError('rgb_motion prediction requires at least 2 past frames')
-
-    return frame_channels * (past_frames - 1)
-
-
-def build_prediction_input(imgs, frame_channels, t_length, input_mode):
-    past_frames = t_length - 1
-    past_channels = frame_channels * past_frames
-    past_rgb = imgs[:, :past_channels]
-
-    if input_mode in ['rgb', 'rgb_motion']:
-        return past_rgb
-
-    batch_size, _, height, width = past_rgb.size()
-    past_rgb_by_frame = past_rgb.contiguous().view(batch_size, past_frames, frame_channels, height, width)
-    frame_diffs = past_rgb_by_frame[:, 1:] - past_rgb_by_frame[:, :-1]
-    frame_diffs = frame_diffs.contiguous().view(batch_size, frame_channels * (past_frames - 1), height, width)
-
-    return torch.cat((past_rgb, frame_diffs), dim=1)
-
-
-def build_motion_input(imgs, frame_channels, t_length):
-    past_frames = t_length - 1
-    past_channels = frame_channels * past_frames
-    past_rgb = imgs[:, :past_channels]
-    batch_size, _, height, width = past_rgb.size()
-    past_rgb_by_frame = past_rgb.contiguous().view(batch_size, past_frames, frame_channels, height, width)
-    frame_diffs = past_rgb_by_frame[:, 1:] - past_rgb_by_frame[:, :-1]
-
-    return frame_diffs.contiguous().view(batch_size, frame_channels * (past_frames - 1), height, width)
-
-
 parser = argparse.ArgumentParser(description="MNAD")
 parser.add_argument('--gpus', nargs='+', type=str, help='gpus')
 parser.add_argument('--batch_size', type=int, default=4, help='batch size for training')
@@ -90,7 +38,6 @@ parser.add_argument('--h', type=int, default=256, help='height of input images')
 parser.add_argument('--w', type=int, default=256, help='width of input images')
 parser.add_argument('--c', type=int, default=3, help='channel of input images')
 parser.add_argument('--method', type=str, default='pred', help='The target task for anoamly detection')
-parser.add_argument('--input_mode', type=str, default='rgb', choices=['rgb', 'rgb_diff', 'rgb_motion'], help='prediction input representation')
 parser.add_argument('--t_length', type=int, default=5, help='length of the frame sequences')
 parser.add_argument('--fdim', type=int, default=512, help='channel dimension of the features')
 parser.add_argument('--mdim', type=int, default=512, help='channel dimension of the memory items')
@@ -103,11 +50,10 @@ parser.add_argument('--dataset_type', type=str, default='ped2', help='type of da
 parser.add_argument('--dataset_path', type=str, default='./dataset', help='directory of data')
 parser.add_argument('--model_dir', type=str, help='directory of model')
 parser.add_argument('--m_items_dir', type=str, help='directory of model')
+parser.add_argument('--patch_size', type=int, default=0, help='patch size for spatial scoring (0=global)')
+parser.add_argument('--patch_agg', type=str, default='max', choices=['max', 'topk_mean'], help='patch aggregation method')
 
 args = parser.parse_args()
-
-if args.method != 'pred' and args.input_mode != 'rgb':
-    raise ValueError('motion input modes are only supported with --method pred')
 
 past_frames = args.t_length - 1
 
@@ -121,7 +67,7 @@ else:
         gpus = gpus + args.gpus[i] + ","
     os.environ["CUDA_VISIBLE_DEVICES"]= gpus[:-1]
 
-torch.backends.cudnn.enabled = True # make sure to use cudnn for computational performance
+torch.backends.cudnn.enabled = True
 
 test_folder = args.dataset_path+"/"+args.dataset_type+"/testing/frames"
 
@@ -144,20 +90,13 @@ m_items = torch.load(args.m_items_dir)
 memory_mode = getattr(model, 'memory_mode', 'single')
 print(f'Loaded model: memory_mode={memory_mode}')
 if args.method == 'pred':
-    input_channels = get_prediction_input_channels(args.c, args.t_length, args.input_mode)
-    motion_input_channels = get_prediction_motion_channels(args.c, args.t_length, args.input_mode)
-    model_input_channels = model.encoder.moduleConv1[0].in_channels
-    if model_input_channels != input_channels:
-        raise ValueError('Loaded model expects {} input channels, but {} mode provides {}'.format(model_input_channels, args.input_mode, input_channels))
-    model_uses_motion = getattr(model, 'use_motion_branch', False)
-    if args.input_mode == 'rgb_motion':
-        if not model_uses_motion:
-            raise ValueError('Loaded model does not contain the rgb_motion branch')
-        model_motion_channels = model.motion_encoder.moduleConv1[0].in_channels
-        if model_motion_channels != motion_input_channels:
-            raise ValueError('Loaded motion branch expects {} input channels, but rgb_motion mode provides {}'.format(model_motion_channels, motion_input_channels))
-    elif model_uses_motion:
-        raise ValueError('Loaded model contains the rgb_motion branch; evaluate it with --input_mode rgb_motion')
+    expected_channels = args.c * past_frames
+    if memory_mode != 'multi':
+        model_input_channels = model.encoder.moduleConv1[0].in_channels
+        if model_input_channels != expected_channels:
+            raise ValueError('Loaded model expects {} input channels, but data provides {}'.format(
+                model_input_channels, expected_channels))
+
 labels = np.load('./data/frame_labels_'+args.dataset_type+'.npy')
 
 videos = OrderedDict()
@@ -209,26 +148,56 @@ for k,(imgs) in enumerate(test_batch):
     imgs = Variable(imgs).cuda()
     
     if args.method == 'pred':
-        model_input = build_prediction_input(imgs, args.c, args.t_length, args.input_mode)
-        motion_input = build_motion_input(imgs, args.c, args.t_length) if args.input_mode == 'rgb_motion' else None
-        target_start = args.c * past_frames
-        target = imgs[:, target_start:]
-        outputs, feas, updated_feas, m_items_test, softmax_score_query, softmax_score_memory, _, _, _, compactness_loss = model.forward(model_input, m_items_test, False, motion_input)
-        mse_imgs = torch.mean(loss_func_mse((outputs[0]+1)/2, (target[0]+1)/2)).item()
+        model_input = imgs[:, :args.c * past_frames]
+        target = imgs[:, args.c * past_frames:]
+        outputs, feas, updated_feas, m_items_test, query_re, top1_keys, keys_ind, compactness_loss = model.forward(model_input, m_items_test, False)
+        
+        # Patch-level or global scoring
+        error_map = loss_func_mse((outputs[0]+1)/2, (target[0]+1)/2)
+        if args.patch_size > 0:
+            C, H, W = error_map.shape
+            patches_h = H // args.patch_size
+            patches_w = W // args.patch_size
+            error_patches = error_map[:, :patches_h*args.patch_size, :patches_w*args.patch_size]
+            error_patches = error_patches.unfold(1, args.patch_size, args.patch_size).unfold(2, args.patch_size, args.patch_size)
+            patch_errors = error_patches.mean(dim=(0, 3, 4))
+            patch_vals = patch_errors.flatten()
+            if args.patch_agg == 'max':
+                mse_imgs = patch_vals.max().item()
+            else:
+                k = max(1, len(patch_vals) // 4)
+                mse_imgs = patch_vals.topk(k).values.mean().item()
+        else:
+            mse_imgs = torch.mean(error_map).item()
         mse_feas = compactness_loss.item()
 
         # Calculating the threshold for updating at the test time
         point_sc = point_score(outputs, target)
     
     else:
-        outputs, feas, updated_feas, m_items_test, softmax_score_query, softmax_score_memory, compactness_loss = model.forward(imgs, m_items_test, False)
-        mse_imgs = torch.mean(loss_func_mse((outputs[0]+1)/2, (imgs[0]+1)/2)).item()
+        outputs, feas, updated_feas, m_items_test, _, _, compactness_loss = model.forward(imgs, m_items_test, False)
+        error_map = loss_func_mse((outputs[0]+1)/2, (imgs[0]+1)/2)
+        if args.patch_size > 0:
+            C, H, W = error_map.shape
+            patches_h = H // args.patch_size
+            patches_w = W // args.patch_size
+            error_patches = error_map[:, :patches_h*args.patch_size, :patches_w*args.patch_size]
+            error_patches = error_patches.unfold(1, args.patch_size, args.patch_size).unfold(2, args.patch_size, args.patch_size)
+            patch_errors = error_patches.mean(dim=(0, 3, 4))
+            patch_vals = patch_errors.flatten()
+            if args.patch_agg == 'max':
+                mse_imgs = patch_vals.max().item()
+            else:
+                k = max(1, len(patch_vals) // 4)
+                mse_imgs = patch_vals.topk(k).values.mean().item()
+        else:
+            mse_imgs = torch.mean(error_map).item()
         mse_feas = compactness_loss.item()
 
         # Calculating the threshold for updating at the test time
         point_sc = point_score(outputs, imgs)
 
-    if  point_sc < args.th:
+    if point_sc < args.th:
         if args.method == 'pred' and hasattr(model, 'update_memory'):
             m_items_test = model.update_memory(feas, m_items_test, False)
         else:
@@ -244,12 +213,12 @@ for k,(imgs) in enumerate(test_batch):
 anomaly_score_total_list = []
 for video in sorted(videos_list):
     video_name = video.split('/')[-1]
-    anomaly_score_total_list += score_sum(anomaly_score_list(psnr_list[video_name]), 
-                                     anomaly_score_list_inv(feature_distance_list[video_name]), args.alpha)
+    anomaly_score_total_list += score_sum(anomaly_score_list_inv(psnr_list[video_name]), 
+                                     anomaly_score_list(feature_distance_list[video_name]), args.alpha)
 
 anomaly_score_total_list = np.asarray(anomaly_score_total_list)
 
-accuracy = AUC(anomaly_score_total_list, np.expand_dims(1-labels_list, 0))
+accuracy = AUC(anomaly_score_total_list, labels_list)
 
 print('The result of ', args.dataset_type)
 print('AUC: ', accuracy*100, '%')
