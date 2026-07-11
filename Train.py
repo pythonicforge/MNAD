@@ -5,24 +5,12 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import torch.optim as optim
-import torchvision
-import torch.nn.init as init
 import torch.utils.data as data
-import torch.utils.data.dataset as dataset
-import torchvision.datasets as dset
 import torchvision.transforms as transforms
 from torch.autograd import Variable
-import torchvision.utils as v_utils
-import matplotlib.pyplot as plt
-import cv2
-import math
-from collections import OrderedDict
-import copy
 import time
 from model.utils import DataLoader
-from sklearn.metrics import roc_auc_score
 from utils import *
-import random
 
 import argparse
 print("All imports completed successfully")
