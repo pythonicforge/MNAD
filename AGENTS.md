@@ -92,6 +92,9 @@ Input: [B, 12, 256, 256]  (4 stacked RGB frames × 3 channels)
 - Train with all: `python Train.py --memory_mode multi --num_memories 2 --multiscale --topk 2 --loss_diversity 0.01 --dataset_type ped2 --exp_dir log`.
 - Evaluate: `python Evaluate.py --dataset_type ped2 --model_dir exp/ped2/pred/log/model.pth --m_items_dir exp/ped2/pred/log/keys.pt`.
 - Evaluate with patch scoring: `python Evaluate.py ... --patch_size 16`.
+- Save checkpoints every 10 epochs (default): `--save_every 10`. Saves `ckpt_E{N}.pth` with model, optimizer, scheduler, and memory keys.
+- Resume training from checkpoint: `python Train.py --resume --resume_from exp/avenue/pred/log/ckpt_E50.pth --dataset_type avenue ...` (same hyperparams).
+- Resume from latest checkpoint in directory: `python Train.py --resume --resume_from exp/avenue/pred/log/ --dataset_type avenue ...`
 
 ## Loss Weights
 | Flag | Default | Controls |
@@ -114,6 +117,6 @@ Input: [B, 12, 256, 256]  (4 stacked RGB frames × 3 channels)
 ## Runtime Gotchas
 - `Train.py` and `Evaluate.py` set `CUDA_VISIBLE_DEVICES` but then unconditionally call `.cuda()`, so CPU-only runs fail.
 - `--gpus` uses `nargs='+'`; pass GPU ids space-separated, e.g. `--gpus 0 1`, not `--gpus 0,1`.
-- Checkpoints are saved with `torch.save(model, ...)`, so renaming or moving model classes/modules can break loading existing `model.pth` files.
+- Checkpoints are saved with `torch.save(model, ...)`, so renaming or moving model classes/modules can break loading existing `model.pth` files. Periodic checkpoints (`ckpt_E*.pth`) use a dict format and also store optimizer/scheduler/memory state for `--resume`.
 - `--num_memories` only applies to `multi` mode; ignored for `single`.
 - Reconstruction (`--method recon`) has a pre-existing input channel mismatch with the default `--t_length 5`. Use `--t_length 2` for reconstruction, or expect errors.

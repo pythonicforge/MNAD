@@ -127,6 +127,40 @@ class Decoder(torch.nn.Module):
         return output
 
 
+class MultiScaleBottleneck(nn.Module):
+    def __init__(self, feat_dim=512, reduction=4):
+        super().__init__()
+        branch_dim = feat_dim // reduction
+        self.branch1x1 = nn.Sequential(
+            nn.Conv2d(feat_dim, branch_dim, kernel_size=1),
+            nn.BatchNorm2d(branch_dim),
+            nn.ReLU(inplace=False)
+        )
+        self.branch3x3 = nn.Sequential(
+            nn.Conv2d(feat_dim, branch_dim, kernel_size=3, stride=1, padding=1),
+            nn.BatchNorm2d(branch_dim),
+            nn.ReLU(inplace=False)
+        )
+        self.branch_dilated = nn.Sequential(
+            nn.Conv2d(feat_dim, branch_dim, kernel_size=3, stride=1, padding=2, dilation=2),
+            nn.BatchNorm2d(branch_dim),
+            nn.ReLU(inplace=False)
+        )
+        fused_dim = branch_dim * reduction
+        self.fusion = nn.Sequential(
+            nn.Conv2d(fused_dim, feat_dim, kernel_size=1),
+            nn.BatchNorm2d(feat_dim),
+            nn.ReLU(inplace=False)
+        )
+
+    def forward(self, x):
+        b1 = self.branch1x1(x)
+        b2 = self.branch3x3(x)
+        b3 = self.branch_dilated(x)
+        b4 = x[:, :b1.size(1), :, :]
+        return self.fusion(torch.cat([b1, b2, b3, b4], dim=1))
+
+
 class MultiScaleFusion(nn.Module):
     def __init__(self, feat_dim=512, proj_channels=(16, 16, 32)):
         super().__init__()
@@ -164,7 +198,8 @@ class convAE(torch.nn.Module):
     def __init__(self, n_channel=3, t_length=5, memory_size=10, feature_dim=512, key_dim=512,
                  temp_update=0.1, temp_gather=0.1, input_channels=None,
                  memory_mode='single', num_memories=2,
-                 use_multiscale=False, topk=None, loss_diversity=0.0,
+                 use_multiscale=False, use_multiscale_bottleneck=False,
+                 topk=None, loss_diversity=0.0,
                  use_margin=False, margin=0.1):
         super(convAE, self).__init__()
 
@@ -174,6 +209,7 @@ class convAE(torch.nn.Module):
         self.memory_mode = memory_mode
         self.num_memories = num_memories
         self.use_multiscale = use_multiscale
+        self.use_multiscale_bottleneck = use_multiscale_bottleneck
         self.topk = topk
         self.loss_diversity = loss_diversity
         self.use_margin = use_margin
@@ -181,6 +217,8 @@ class convAE(torch.nn.Module):
 
         if use_multiscale:
             self.multiscale_fusion = MultiScaleFusion(feature_dim)
+        if use_multiscale_bottleneck:
+            self.multiscale_bottleneck = MultiScaleBottleneck(feature_dim)
 
         if memory_mode == 'multi':
             if feature_dim % num_memories != 0:
@@ -266,8 +304,11 @@ class convAE(torch.nn.Module):
 
         fea, skip1, skip2, skip3 = self.encoder(x)
 
-        if self.use_multiscale:
+        if getattr(self, 'use_multiscale', False):
             fea = self.multiscale_fusion(fea, skip1, skip2, skip3)
+
+        if getattr(self, 'use_multiscale_bottleneck', False):
+            fea = self.multiscale_bottleneck(fea)
 
         if train:
             updated_fea, keys, separateness_loss, compactness_loss, diversity_loss, margin_loss = self._memory_forward(fea, keys, train)

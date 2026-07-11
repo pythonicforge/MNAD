@@ -52,6 +52,7 @@ parser.add_argument('--model_dir', type=str, help='directory of model')
 parser.add_argument('--m_items_dir', type=str, help='directory of model')
 parser.add_argument('--patch_size', type=int, default=0, help='patch size for spatial scoring (0=global)')
 parser.add_argument('--patch_agg', type=str, default='max', choices=['max', 'topk_mean'], help='patch aggregation method')
+parser.add_argument('--multiscale_bottleneck', action='store_true', help='enable multi-scale bottleneck (must match training)')
 
 args = parser.parse_args()
 
@@ -84,9 +85,11 @@ test_batch = data.DataLoader(test_dataset, batch_size = args.test_batch_size,
 loss_func_mse = nn.MSELoss(reduction='none')
 
 # Loading the trained model
-model = torch.load(args.model_dir)
+_raw = torch.load(args.model_dir, weights_only=False)
+model = _raw['model'] if isinstance(_raw, dict) and 'model' in _raw else _raw
 model.cuda()
-m_items = torch.load(args.m_items_dir)
+_k = torch.load(args.m_items_dir, weights_only=False)
+m_items = _k['m_items'] if isinstance(_k, dict) and 'm_items' in _k else _k
 memory_mode = getattr(model, 'memory_mode', 'single')
 print(f'Loaded model: memory_mode={memory_mode}')
 if args.method == 'pred':
@@ -98,6 +101,19 @@ if args.method == 'pred':
                 model_input_channels, expected_channels))
 
 labels = np.load('./data/frame_labels_'+args.dataset_type+'.npy')
+
+config_flags = []
+config_flags.append(f'method={args.method}')
+config_flags.append(f'memory={memory_mode}')
+msb = getattr(model, 'use_multiscale_bottleneck', False)
+if msb:
+    config_flags.append('multiscale_bottleneck=ON')
+if args.patch_size > 0:
+    config_flags.append(f'patch_size={args.patch_size}')
+    config_flags.append(f'patch_agg={args.patch_agg}')
+config_flags.append(f'alpha={args.alpha}')
+config_flags.append(f'th={args.th}')
+print('Eval config: ' + ' | '.join(config_flags))
 
 videos = OrderedDict()
 videos_list = sorted(glob.glob(os.path.join(test_folder, '*')))
@@ -222,3 +238,5 @@ accuracy = AUC(anomaly_score_total_list, labels_list)
 
 print('The result of ', args.dataset_type)
 print('AUC: ', accuracy*100, '%')
+if args.patch_size > 0:
+    print('Patch scoring: size={}, agg={}'.format(args.patch_size, args.patch_agg))

@@ -55,7 +55,11 @@ parser.add_argument('--exp_dir', type=str, default='log', help='directory of log
 parser.add_argument('--memory_mode', type=str, default='single', choices=['single', 'multi'], help='memory architecture')
 parser.add_argument('--num_memories', type=int, default=2, help='number of memory banks (multi mode)')
 parser.add_argument('--multiscale', action='store_true', help='enable multi-scale RGB feature fusion')
+parser.add_argument('--multiscale_bottleneck', action='store_true', help='enable multi-scale bottleneck on encoder features')
 parser.add_argument('--topk', type=int, default=None, help='top-k memory retrieval (default: None = dense)')
+parser.add_argument('--save_every', type=int, default=10, help='save checkpoint every N epochs (0 to disable)')
+parser.add_argument('--resume', action='store_true', help='resume training from a checkpoint')
+parser.add_argument('--resume_from', type=str, default=None, help='path to checkpoint dir or .pth file to resume from')
 
 args = parser.parse_args()
 
@@ -108,7 +112,8 @@ if args.method == 'pred':
     model = convAE(args.c, args.t_length, args.msize, args.fdim, args.mdim,
                    input_channels=input_channels,
                    memory_mode=args.memory_mode, num_memories=args.num_memories,
-                   use_multiscale=args.multiscale, topk=args.topk,
+                   use_multiscale=args.multiscale, use_multiscale_bottleneck=args.multiscale_bottleneck,
+                   topk=args.topk,
                    loss_diversity=args.loss_diversity,
                    use_margin=(args.loss_margin > 0), margin=args.margin)
 else:
@@ -118,6 +123,8 @@ params = list(model.encoder.parameters()) + list(model.decoder.parameters())
 if args.method == 'pred':
     if args.multiscale:
         params += list(model.multiscale_fusion.parameters())
+    if args.multiscale_bottleneck:
+        params += list(model.multiscale_bottleneck.parameters())
     if args.memory_mode == 'multi':
         for mem in model.memories:
             pass  # Memory has no trainable params (keys are external)
@@ -133,7 +140,8 @@ log_dir = os.path.join('./exp', args.dataset_type, args.method, args.exp_dir)
 if not os.path.exists(log_dir):
     os.makedirs(log_dir)
 orig_stdout = sys.stdout
-f = open(os.path.join(log_dir, 'log.txt'),'w')
+log_mode = 'a' if args.resume else 'w'
+f = open(os.path.join(log_dir, 'log.txt'), log_mode)
 sys.stdout= f
 
 def log_train(message):
@@ -155,9 +163,46 @@ else:
     m_items = F.normalize(torch.rand((args.msize, args.mdim), dtype=torch.float), dim=1).cuda()
     log_train('Single-memory mode')
 
+start_epoch = 0
+if args.resume:
+    if args.resume_from is None:
+        raise ValueError('--resume requires --resume_from to point to a checkpoint file or directory')
+    ckpt_path = args.resume_from
+    if os.path.isdir(ckpt_path):
+        ckpts = sorted([f for f in os.listdir(ckpt_path) if f.startswith('ckpt_E') and f.endswith('.pth')])
+        if not ckpts:
+            raise FileNotFoundError(f'No checkpoints found in {ckpt_path}')
+        ckpt_path = os.path.join(ckpt_path, ckpts[-1])
+    ckpt = torch.load(ckpt_path, map_location='cuda')
+    model = ckpt['model']
+    optimizer.load_state_dict(ckpt['optimizer'])
+    scheduler.load_state_dict(ckpt['scheduler'])
+    m_items = ckpt['m_items']
+    start_epoch = ckpt['epoch']
+    print(f'Resumed from {ckpt_path} at epoch {start_epoch}')
+
 training_start = time.time()
 
-for epoch in range(args.epochs):
+config_flags = []
+config_flags.append(f'method={args.method}')
+config_flags.append(f'memory={args.memory_mode}')
+if args.memory_mode == 'multi':
+    config_flags.append(f'num_memories={args.num_memories}')
+if args.multiscale:
+    config_flags.append('multiscale_fusion=ON')
+if args.multiscale_bottleneck:
+    config_flags.append('multiscale_bottleneck=ON')
+if args.topk is not None:
+    config_flags.append(f'topk={args.topk}')
+if args.loss_diversity > 0:
+    config_flags.append(f'diversity={args.loss_diversity}')
+if args.loss_margin > 0:
+    config_flags.append(f'margin={args.loss_margin}(thresh={args.margin})')
+if args.resume:
+    config_flags.append(f'RESUMED from epoch {start_epoch}')
+log_train('Config: ' + ' | '.join(config_flags))
+
+for epoch in range(start_epoch, args.epochs):
     labels_list = []
     model.train()
     
@@ -188,7 +233,7 @@ for epoch in range(args.epochs):
             loss_pixel = torch.mean(loss_func_mse(outputs, imgs))
             
         loss = loss_pixel + args.loss_compact * compactness_loss + args.loss_separate * separateness_loss + args.loss_diversity * diversity_loss + args.loss_margin * margin_loss
-        loss.backward(retain_graph=True)
+        loss.backward()
         optimizer.step()
         epoch_loss_pixel += loss_pixel.item()
         epoch_loss_compact += compactness_loss.item()
@@ -198,6 +243,8 @@ for epoch in range(args.epochs):
         epoch_batches += 1
         
     scheduler.step()
+    torch.cuda.empty_cache()
+    current_lr = scheduler.get_last_lr()[0]
     epoch_elapsed = time.time() - epoch_start
     total_elapsed = time.time() - training_start
     avg_loss_pixel = epoch_loss_pixel / epoch_batches
@@ -205,21 +252,45 @@ for epoch in range(args.epochs):
     avg_loss_separate = epoch_loss_separate / epoch_batches
     avg_loss_diversity = epoch_loss_diversity / epoch_batches
     avg_loss_margin = epoch_loss_margin / epoch_batches
+    total_loss = avg_loss_pixel + args.loss_compact * avg_loss_compact + args.loss_separate * avg_loss_separate + args.loss_diversity * avg_loss_diversity + args.loss_margin * avg_loss_margin
+    
+    remaining = epoch_elapsed * (args.epochs - epoch - 1)
+    hours, remainder = divmod(int(remaining), 3600)
+    minutes, seconds = divmod(remainder, 60)
+    eta_str = f'{hours}h{minutes:02d}m{seconds:02d}s'
+    
+    gpu_mem = ''
+    if torch.cuda.is_available():
+        gpu_mem = f' | GPU {torch.cuda.memory_allocated()/1024**2:.0f}MB'
     
     log_train('----------------------------------------')
-    log_train('Epoch: {} / {}'.format(epoch+1, args.epochs))
-    if args.method == 'pred':
-        log_train('Loss: Prediction {:.6f}/ Compactness {:.6f}/ Separateness {:.6f}/ Diversity {:.6f}/ Margin {:.6f}'.format(
-            avg_loss_pixel, avg_loss_compact, avg_loss_separate, avg_loss_diversity, avg_loss_margin))
-    else:
-        log_train('Loss: Reconstruction {:.6f}/ Compactness {:.6f}/ Separateness {:.6f}/ Diversity {:.6f}/ Margin {:.6f}'.format(
-            avg_loss_pixel, avg_loss_compact, avg_loss_separate, avg_loss_diversity, avg_loss_margin))
-    log_train('Time: Epoch {:.2f}s / Total {:.2f}s'.format(epoch_elapsed, total_elapsed))
+    log_train('Epoch: {} / {} | LR: {:.2e}'.format(epoch+1, args.epochs, current_lr))
+    log_train('Loss: Pred {:.6f} | Comp {:.6f} | Sep {:.6f} | Div {:.6f} | Marg {:.6f} | Total {:.6f}'.format(
+        avg_loss_pixel, avg_loss_compact, avg_loss_separate, avg_loss_diversity, avg_loss_margin, total_loss))
+    log_train('Time: Epoch {:.2f}s | Total {:.2f}s | ETA {}{}'.format(epoch_elapsed, total_elapsed, eta_str, gpu_mem))
     log_train('----------------------------------------')
-    
+
+    if args.save_every > 0 and (epoch + 1) % args.save_every == 0:
+        ckpt_path = os.path.join(log_dir, f'ckpt_E{epoch+1}.pth')
+        torch.save({
+            'epoch': epoch + 1,
+            'model': model,
+            'optimizer': optimizer.state_dict(),
+            'scheduler': scheduler.state_dict(),
+            'm_items': m_items,
+        }, ckpt_path)
+        log_train(f'Checkpoint saved: E{epoch+1}')
+
 print('Training is finished')
 torch.save(model, os.path.join(log_dir, 'model.pth'))
 torch.save(m_items, os.path.join(log_dir, 'keys.pt'))
+torch.save({
+    'epoch': args.epochs,
+    'model': model,
+    'optimizer': optimizer.state_dict(),
+    'scheduler': scheduler.state_dict(),
+    'm_items': m_items,
+}, os.path.join(log_dir, 'ckpt_final.pth'))
     
 sys.stdout = orig_stdout
 f.close()
