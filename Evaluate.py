@@ -4,27 +4,14 @@ import sys
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-import torch.optim as optim
-import torchvision
-import torch.nn.init as init
 import torch.utils.data as data
-import torch.utils.data.dataset as dataset
-import torchvision.datasets as dset
 import torchvision.transforms as transforms
 from torch.autograd import Variable
-import torchvision.utils as v_utils
-import matplotlib.pyplot as plt
-import cv2
-import math
-from collections import OrderedDict
-import copy
 import time
 from model.utils import DataLoader
 from model.final_future_prediction_with_memory_spatial_sumonly_weight_ranking_top1 import *
 from model.Reconstruction import *
-from sklearn.metrics import roc_auc_score
 from utils import *
-import random
 import glob
 
 import argparse
@@ -50,8 +37,13 @@ parser.add_argument('--dataset_type', type=str, default='ped2', help='type of da
 parser.add_argument('--dataset_path', type=str, default='./dataset', help='directory of data')
 parser.add_argument('--model_dir', type=str, help='directory of model')
 parser.add_argument('--m_items_dir', type=str, help='directory of model')
+parser.add_argument('--patch_size', type=int, default=0, help='patch size for spatial scoring (0=global)')
+parser.add_argument('--patch_agg', type=str, default='max', choices=['max', 'topk_mean'], help='patch aggregation method')
+parser.add_argument('--multiscale_bottleneck', action='store_true', help='enable multi-scale bottleneck (must match training)')
 
 args = parser.parse_args()
+
+past_frames = args.t_length - 1
 
 os.environ["CUDA_DEVICE_ORDER"]="PCI_BUS_ID"
 if args.gpus is None:
@@ -63,7 +55,7 @@ else:
         gpus = gpus + args.gpus[i] + ","
     os.environ["CUDA_VISIBLE_DEVICES"]= gpus[:-1]
 
-torch.backends.cudnn.enabled = True # make sure to use cudnn for computational performance
+torch.backends.cudnn.enabled = True
 
 test_folder = args.dataset_path+"/"+args.dataset_type+"/testing/frames"
 
@@ -80,10 +72,35 @@ test_batch = data.DataLoader(test_dataset, batch_size = args.test_batch_size,
 loss_func_mse = nn.MSELoss(reduction='none')
 
 # Loading the trained model
-model = torch.load(args.model_dir)
+_raw = torch.load(args.model_dir, weights_only=False)
+model = _raw['model'] if isinstance(_raw, dict) and 'model' in _raw else _raw
 model.cuda()
-m_items = torch.load(args.m_items_dir)
+_k = torch.load(args.m_items_dir, weights_only=False)
+m_items = _k['m_items'] if isinstance(_k, dict) and 'm_items' in _k else _k
+memory_mode = getattr(model, 'memory_mode', 'single')
+print(f'Loaded model: memory_mode={memory_mode}')
+if args.method == 'pred':
+    expected_channels = args.c * past_frames
+    if memory_mode != 'multi':
+        model_input_channels = model.encoder.moduleConv1[0].in_channels
+        if model_input_channels != expected_channels:
+            raise ValueError('Loaded model expects {} input channels, but data provides {}'.format(
+                model_input_channels, expected_channels))
+
 labels = np.load('./data/frame_labels_'+args.dataset_type+'.npy')
+
+config_flags = []
+config_flags.append(f'method={args.method}')
+config_flags.append(f'memory={memory_mode}')
+msb = getattr(model, 'use_multiscale_bottleneck', False)
+if msb:
+    config_flags.append('multiscale_bottleneck=ON')
+if args.patch_size > 0:
+    config_flags.append(f'patch_size={args.patch_size}')
+    config_flags.append(f'patch_agg={args.patch_agg}')
+config_flags.append(f'alpha={args.alpha}')
+config_flags.append(f'th={args.th}')
+print('Eval config: ' + ' | '.join(config_flags))
 
 videos = OrderedDict()
 videos_list = sorted(glob.glob(os.path.join(test_folder, '*')))
@@ -106,7 +123,7 @@ print('Evaluation of', args.dataset_type)
 for video in sorted(videos_list):
     video_name = video.split('/')[-1]
     if args.method == 'pred':
-        labels_list = np.append(labels_list, labels[0][4+label_length:videos[video_name]['length']+label_length])
+        labels_list = np.append(labels_list, labels[0][past_frames+label_length:videos[video_name]['length']+label_length])
     else:
         labels_list = np.append(labels_list, labels[0][label_length:videos[video_name]['length']+label_length])
     label_length += videos[video_name]['length']
@@ -116,14 +133,14 @@ for video in sorted(videos_list):
 label_length = 0
 video_num = 0
 label_length += videos[videos_list[video_num].split('/')[-1]]['length']
-m_items_test = m_items.clone()
+m_items_test = [t.clone() for t in m_items] if isinstance(m_items, list) else m_items.clone()
 
 model.eval()
 
 for k,(imgs) in enumerate(test_batch):
     
     if args.method == 'pred':
-        if k == label_length-4*(video_num+1):
+        if k == label_length-past_frames*(video_num+1):
             video_num += 1
             label_length += videos[videos_list[video_num].split('/')[-1]]['length']
     else:
@@ -134,25 +151,62 @@ for k,(imgs) in enumerate(test_batch):
     imgs = Variable(imgs).cuda()
     
     if args.method == 'pred':
-        outputs, feas, updated_feas, m_items_test, softmax_score_query, softmax_score_memory, _, _, _, compactness_loss = model.forward(imgs[:,0:3*4], m_items_test, False)
-        mse_imgs = torch.mean(loss_func_mse((outputs[0]+1)/2, (imgs[0,3*4:]+1)/2)).item()
+        model_input = imgs[:, :args.c * past_frames]
+        target = imgs[:, args.c * past_frames:]
+        outputs, feas, updated_feas, m_items_test, query_re, top1_keys, keys_ind, compactness_loss = model.forward(model_input, m_items_test, False)
+        
+        # Patch-level or global scoring
+        error_map = loss_func_mse((outputs[0]+1)/2, (target[0]+1)/2)
+        if args.patch_size > 0:
+            C, H, W = error_map.shape
+            patches_h = H // args.patch_size
+            patches_w = W // args.patch_size
+            error_patches = error_map[:, :patches_h*args.patch_size, :patches_w*args.patch_size]
+            error_patches = error_patches.unfold(1, args.patch_size, args.patch_size).unfold(2, args.patch_size, args.patch_size)
+            patch_errors = error_patches.mean(dim=(0, 3, 4))
+            patch_vals = patch_errors.flatten()
+            if args.patch_agg == 'max':
+                mse_imgs = patch_vals.max().item()
+            else:
+                k = max(1, len(patch_vals) // 4)
+                mse_imgs = patch_vals.topk(k).values.mean().item()
+        else:
+            mse_imgs = torch.mean(error_map).item()
         mse_feas = compactness_loss.item()
 
         # Calculating the threshold for updating at the test time
-        point_sc = point_score(outputs, imgs[:,3*4:])
+        point_sc = point_score(outputs, target)
     
     else:
-        outputs, feas, updated_feas, m_items_test, softmax_score_query, softmax_score_memory, compactness_loss = model.forward(imgs, m_items_test, False)
-        mse_imgs = torch.mean(loss_func_mse((outputs[0]+1)/2, (imgs[0]+1)/2)).item()
+        outputs, feas, updated_feas, m_items_test, _, _, compactness_loss = model.forward(imgs, m_items_test, False)
+        error_map = loss_func_mse((outputs[0]+1)/2, (imgs[0]+1)/2)
+        if args.patch_size > 0:
+            C, H, W = error_map.shape
+            patches_h = H // args.patch_size
+            patches_w = W // args.patch_size
+            error_patches = error_map[:, :patches_h*args.patch_size, :patches_w*args.patch_size]
+            error_patches = error_patches.unfold(1, args.patch_size, args.patch_size).unfold(2, args.patch_size, args.patch_size)
+            patch_errors = error_patches.mean(dim=(0, 3, 4))
+            patch_vals = patch_errors.flatten()
+            if args.patch_agg == 'max':
+                mse_imgs = patch_vals.max().item()
+            else:
+                k = max(1, len(patch_vals) // 4)
+                mse_imgs = patch_vals.topk(k).values.mean().item()
+        else:
+            mse_imgs = torch.mean(error_map).item()
         mse_feas = compactness_loss.item()
 
         # Calculating the threshold for updating at the test time
         point_sc = point_score(outputs, imgs)
 
-    if  point_sc < args.th:
-        query = F.normalize(feas, dim=1)
-        query = query.permute(0,2,3,1) # b X h X w X d
-        m_items_test = model.memory.update(query, m_items_test, False)
+    if point_sc < args.th:
+        if args.method == 'pred' and hasattr(model, 'update_memory'):
+            m_items_test = model.update_memory(feas, m_items_test, False)
+        else:
+            query = F.normalize(feas, dim=1)
+            query = query.permute(0,2,3,1)
+            m_items_test = model.memory.update(query, m_items_test, False)
 
     psnr_list[videos_list[video_num].split('/')[-1]].append(psnr(mse_imgs))
     feature_distance_list[videos_list[video_num].split('/')[-1]].append(mse_feas)
@@ -162,12 +216,14 @@ for k,(imgs) in enumerate(test_batch):
 anomaly_score_total_list = []
 for video in sorted(videos_list):
     video_name = video.split('/')[-1]
-    anomaly_score_total_list += score_sum(anomaly_score_list(psnr_list[video_name]), 
-                                     anomaly_score_list_inv(feature_distance_list[video_name]), args.alpha)
+    anomaly_score_total_list += score_sum(anomaly_score_list_inv(psnr_list[video_name]), 
+                                     anomaly_score_list(feature_distance_list[video_name]), args.alpha)
 
 anomaly_score_total_list = np.asarray(anomaly_score_total_list)
 
-accuracy = AUC(anomaly_score_total_list, np.expand_dims(1-labels_list, 0))
+accuracy = AUC(anomaly_score_total_list, labels_list)
 
 print('The result of ', args.dataset_type)
 print('AUC: ', accuracy*100, '%')
+if args.patch_size > 0:
+    print('Patch scoring: size={}, agg={}'.format(args.patch_size, args.patch_agg))
